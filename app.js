@@ -40,7 +40,8 @@
     ownerUnlocked: false, stationUnlocked: false,
     date: todayISO(), reportMonth: monthISO(), reportStation: 'Mtn',
     selectedCounter: null,
-    reportYear: todayISO().slice(0, 4), leaveKind: null
+    reportYear: todayISO().slice(0, 4), leaveKind: null,
+    pickOp: null, pickSel: null
   };
   let pollTimer = null;
   let lastReport = null;
@@ -48,7 +49,10 @@
   let lastShiftReport = null;
   let lastLeaveReport = null;
 
-  function todayISO() { const d = new Date(); return d.toISOString().slice(0, 10); }
+  function fmtLocal(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  function todayISO() { return fmtLocal(new Date()); }
+  function addDays(iso, n) { const p = iso.split('-').map(Number); return fmtLocal(new Date(p[0], p[1] - 1, p[2] + n)); }
+  function initials(n) { return n.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('') || '?'; }
   function monthISO() { return todayISO().slice(0, 7); }
   function stationOf(code) { return STATIONS.find(s => s.code === code); }
   function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -78,6 +82,21 @@
   async function saveDuty(code, date, obj) {
     try { await db.collection('duty').doc(code + '_' + date).set({ entries: obj }); }
     catch (e) { console.error(e); showToast('Could not save — check your connection'); }
+  }
+  // Saves one operator's duty. Returns true if saved, false if that operator already has duty
+  // for the date (saved duty is locked), or null if the save failed.
+  async function saveDutyEntry(code, date, op, value) {
+    const ref = db.collection('duty').doc(code + '_' + date);
+    try {
+      return await db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        const entries = snap.exists ? ((snap.data() || {}).entries || {}) : {};
+        if (entries[op]) return false;
+        entries[op] = value;
+        tx.set(ref, { entries });
+        return true;
+      });
+    } catch (e) { console.error(e); showToast('Could not save — check your connection'); return null; }
   }
   async function getStationPin(code) {
     try {
@@ -239,6 +258,7 @@
   async function renderAdmin() {
     if (!state.stationUnlocked) { state.screen = 'admin-gate'; return renderAdminGate(); }
     const code = state.station, st = stationOf(code);
+    if (state.tab === 'duty' && state.pickOp) return renderPicker(code);
     const tabsHtml = `<div class="tabs">
         <button class="tab ${state.tab === 'duty' ? 'active' : ''}" data-tab="duty">Today's Duty</button>
         <button class="tab ${state.tab === 'operators' ? 'active' : ''}" data-tab="operators">Operators</button>
@@ -270,49 +290,85 @@
       <div class="card"><h3>Roster (${ops.length})</h3>${rows}</div>`;
   }
 
+  function kindOfCounter(c) {
+    c = normCounter(c);
+    if (c === REST) return 'r';
+    if (c === LEAVE) return 'l';
+    if (MORNING_COUNTERS.includes(c)) return 'm';
+    if (EVENING_COUNTERS.includes(c)) return 'e';
+    return 'n';
+  }
+  function dutyBadge(entry) {
+    const c = normCounter(entry.counter);
+    let k = kindOfCounter(c);
+    if (SHIFT_COUNTERS.includes(c)) k = entry.shift === 'Morning' ? 'm' : entry.shift === 'Evening' ? 'e' : 'n';
+    const label = counterLabel(c) + (SHIFT_COUNTERS.includes(c) && entry.shift ? ' · ' + entry.shift : '');
+    return `<span class="tag ${k}">${esc(label)}</span>`;
+  }
+
   async function renderDutyTab(code) {
     const ops = await getOperators(code);
     const duty = await getDuty(code, state.date);
     if (!ops.length) {
       return `<div class="card"><div class="empty">Add operators first in the Operators tab before entering duty.</div></div>`;
     }
+    const done = ops.filter(n => duty[n]).length;
+    const pct = Math.round(done / ops.length * 100);
+    const prev = await getDuty(code, addDays(state.date, -1));
+    const copyable = ops.filter(n => !duty[n] && prev[n] && normCounter(prev[n].counter) !== LEAVE).length;
     const rows = ops.map(n => {
-      const existing = duty[n];
-      if (existing) {
-        const shiftDot = existing.shift ? `<span class="shift-dot dot-${existing.shift}"></span>${existing.shift} · ` : '';
-        return `<div class="duty-row">
-          <div class="name">${esc(n)}<span class="locked-badge">✓ Saved</span></div>
-          <div class="counter-pill">${shiftDot}${esc(counterLabel(existing.counter))}</div>
-        </div>`;
+      const e = duty[n];
+      if (e) {
+        return `<button class="op locked" type="button" data-locked="${esc(n)}"><span class="av">${esc(initials(n))}</span><span class="nm">${esc(n)}</span>${dutyBadge(e)}<span class="lockmark">✓</span></button>`;
       }
-      const shiftSelId = 'shift_' + btoa(n).replace(/=/g, '');
-      const counterSelId = 'counter_' + btoa(n).replace(/=/g, '');
-      const counterOpts = ['', ...ALL_COUNTERS, REST, LEAVE].map(c => c === '' ?
-        `<option value="">Select counter…</option>` : `<option value="${esc(c)}">${esc(counterLabel(c))}</option>`).join('');
-      return `<div class="duty-row" data-op="${esc(n)}">
-          <div class="name">${esc(n)}</div>
-          <div class="duty-controls">
-            <select class="field counter-select" id="${counterSelId}" data-op="${esc(n)}">${counterOpts}</select>
-            <select class="field shift-select" id="${shiftSelId}" data-op="${esc(n)}" style="display:none;">
-              <option value="">Select shift…</option>
-              ${SHIFTS.map(s => `<option value="${s}">${s}</option>`).join('')}
-            </select>
-          </div>
-          <button class="btn btn-primary btn-sm save-duty-btn" data-op="${esc(n)}" style="margin-top:9px;width:100%;">Save duty</button>
-        </div>`;
+      return `<button class="op todo" type="button" data-pick="${esc(n)}"><span class="av">${esc(initials(n))}</span><span class="nm">${esc(n)}</span><span class="tag todo">Tap to assign</span></button>`;
     }).join('');
     return `<div class="date-picker-row">
         <button class="btn btn-ghost btn-sm" id="dateBack">‹</button>
         <input type="date" class="field" id="dutyDate" value="${state.date}"/>
         <button class="btn btn-ghost btn-sm" id="dateFwd">›</button>
       </div>
-      <div class="row-flex" style="margin:-6px 0 14px;">
+      <div class="row-flex" style="margin:-6px 0 12px;">
         <button class="btn btn-ghost btn-sm" data-jump="0">Today</button>
         <button class="btn btn-ghost btn-sm" data-jump="7">+1 Week</button>
         <button class="btn btn-ghost btn-sm" data-jump="30">+1 Month</button>
       </div>
-      <div style="font-size:11.5px;color:var(--muted);margin:-6px 0 14px;">You can plan and save duty for any future date — pick it above, no restrictions.</div>
+      <div class="prog-label"><b>${done} of ${ops.length} done</b><span>Tap a name to assign duty</span></div>
+      <div class="prog"><i style="width:${pct}%"></i></div>
+      ${copyable ? `<button class="same" type="button" id="btnCopyPrev">Copy yesterday's duty for ${copyable} name${copyable === 1 ? '' : 's'}</button>` : ''}
       ${rows}`;
+  }
+
+  function renderPicker(code) {
+    const st = stationOf(code);
+    const op = state.pickOp;
+    const sel = state.pickSel;
+    const isSel = (c, s) => sel && sel.counter === c && (sel.shift || null) === (s || null);
+    const tile = (c, cls) => `<button class="tile ${cls}${isSel(c, null) ? ' sel' : ''}" type="button" data-c="${esc(c)}">${esc(counterLabel(c))}</button>`;
+    const twoShift = SHIFT_COUNTERS.map(c => `<div class="wide"><div class="t">${esc(c)}</div><div class="shifts">${SHIFTS.map(s =>
+      `<button class="sh ${s.toLowerCase()}${isSel(c, s) ? ' sel' : ''}" type="button" data-c="${esc(c)}" data-s="${s}">${s}</button>`).join('')}</div></div>`).join('');
+    const morningOrder = ['Candidates', 'MDC', 'Panel', 'IPD Billing', 'Refund'];
+    const dateLabel = new Date(state.date + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+    return topbar(st.name + ' Admin', 'Assign duty', true) + `
+      <div class="container">
+        <button class="btn btn-ghost btn-sm" id="btnPickBack" style="margin-bottom:12px;">← Back to list</button>
+        <div class="pick-h"><b>${esc(op)}</b><small>${esc(dateLabel)} · tap one duty, then save</small></div>
+        <div class="grid">
+          <div class="sec">Two-shift counters</div>
+          ${twoShift}
+          <div class="sec">Morning counters</div>
+          ${morningOrder.map(c => tile(c, 'morning')).join('')}
+          <div class="sec">Evening counter</div>
+          ${tile('CR Complex', 'evening')}
+          <div class="sec">Off duty</div>
+          ${tile(REST, 'rest')}
+          ${tile(LEAVE, 'leave')}
+        </div>
+        <div class="savebar">
+          <div class="chosen" id="chosen">${sel ? 'Selected: ' + esc(counterLabel(sel.counter) + (sel.shift ? ' · ' + sel.shift : '')) : 'Nothing selected yet'}</div>
+          <button class="save" type="button" id="btnPickSave" ${sel ? '' : 'disabled'}>Save and go to next name</button>
+        </div>
+      </div>`;
   }
 
   async function renderHistoryTab(code) {
@@ -344,8 +400,8 @@
   }
 
   function bindAdmin() {
-    document.getElementById('btnBack').addEventListener('click', () => { stopPoll(); state.screen = 'home'; render(); });
-    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { state.tab = t.dataset.tab; render(); }));
+    document.getElementById('btnBack').addEventListener('click', () => { stopPoll(); state.pickOp = null; state.pickSel = null; state.screen = 'home'; render(); });
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { state.tab = t.dataset.tab; state.pickOp = null; state.pickSel = null; render(); }));
 
     if (state.tab === 'operators') {
       document.getElementById('btnAddOp').addEventListener('click', addOperatorHandler);
@@ -358,44 +414,60 @@
         render();
       }));
     }
-    if (state.tab === 'duty') {
-      document.getElementById('dutyDate').addEventListener('change', e => { state.date = e.target.value; render(); });
+    if (state.tab === 'duty' && state.pickOp) {
+      document.getElementById('btnPickBack').addEventListener('click', () => { state.pickOp = null; state.pickSel = null; render(); });
+      document.querySelectorAll('[data-c]').forEach(b => b.addEventListener('click', () => {
+        state.pickSel = { counter: b.dataset.c, shift: b.dataset.s || null };
+        document.querySelectorAll('[data-c].sel').forEach(x => x.classList.remove('sel'));
+        b.classList.add('sel');
+        document.getElementById('chosen').textContent = 'Selected: ' + counterLabel(state.pickSel.counter) + (state.pickSel.shift ? ' · ' + state.pickSel.shift : '');
+        document.getElementById('btnPickSave').disabled = false;
+      }));
+      document.getElementById('btnPickSave').addEventListener('click', async () => {
+        const code = state.station, op = state.pickOp, sel = state.pickSel;
+        if (!sel) return;
+        const ok = await saveDutyEntry(code, state.date, op, { counter: sel.counter, shift: sel.shift });
+        if (ok === null) return;
+        showToast(ok ? 'Saved ' + op + ' — ' + counterLabel(sel.counter) + (sel.shift ? ' (' + sel.shift + ')' : '') : op + ' already has duty saved for this date');
+        const ops = await getOperators(code);
+        const duty = await getDuty(code, state.date);
+        const idx = ops.indexOf(op);
+        const next = [...ops.slice(idx + 1), ...ops.slice(0, Math.max(idx, 0))].find(n => !duty[n]);
+        state.pickSel = null; state.pickOp = next || null;
+        if (!next) showToast('All operators are done for this date');
+        render();
+      });
+    } else if (state.tab === 'duty') {
+      document.getElementById('dutyDate').addEventListener('change', e => { if (e.target.value) { state.date = e.target.value; render(); } });
       document.getElementById('dateBack').addEventListener('click', () => { shiftDate(-1); render(); });
       document.getElementById('dateFwd').addEventListener('click', () => { shiftDate(1); render(); });
       document.querySelectorAll('[data-jump]').forEach(b => b.addEventListener('click', () => {
         const days = parseInt(b.dataset.jump, 10);
-        const d = days === 0 ? new Date() : new Date(state.date + 'T00:00:00');
-        if (days > 0) d.setDate(d.getDate() + days);
-        state.date = d.toISOString().slice(0, 10);
+        state.date = days === 0 ? todayISO() : addDays(state.date, days);
         render();
       }));
-      document.querySelectorAll('.counter-select').forEach(sel => {
-        sel.addEventListener('change', () => {
-          const op = sel.dataset.op;
-          const shiftSel = document.querySelector('.shift-select[data-op="' + CSS.escape(op) + '"]');
-          if (SHIFT_COUNTERS.includes(sel.value)) { shiftSel.style.display = 'block'; }
-          else { shiftSel.style.display = 'none'; shiftSel.value = ''; }
-        });
-      });
-      document.querySelectorAll('.save-duty-btn').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const op = btn.dataset.op;
-          const counterSel = document.querySelector('.counter-select[data-op="' + CSS.escape(op) + '"]');
-          const shiftSel = document.querySelector('.shift-select[data-op="' + CSS.escape(op) + '"]');
-          const counter = counterSel.value;
-          if (!counter) { showToast('Select a counter for ' + op); return; }
-          let shift = null;
-          if (SHIFT_COUNTERS.includes(counter)) {
-            shift = shiftSel.value;
-            if (!shift) { showToast('Select a shift for ' + op); return; }
-          }
-          const code = state.station;
-          const duty = await getDuty(code, state.date);
-          duty[op] = { counter, shift };
-          await saveDuty(code, state.date, duty);
-          showToast('Saved ' + op + ' — ' + counter + (shift ? ' (' + shift + ')' : ''));
-          render();
-        });
+      document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {
+        state.pickOp = b.dataset.pick; state.pickSel = null; render();
+        window.scrollTo(0, 0);
+      }));
+      document.querySelectorAll('[data-locked]').forEach(b => b.addEventListener('click', () => {
+        showToast('Already saved. Only the Owner can change it.');
+      }));
+      const copyBtn = document.getElementById('btnCopyPrev');
+      if (copyBtn) copyBtn.addEventListener('click', async () => {
+        const code = state.station;
+        const ops = await getOperators(code);
+        const prev = await getDuty(code, addDays(state.date, -1));
+        const cur = await getDuty(code, state.date);
+        const todo = ops.filter(n => !cur[n] && prev[n] && normCounter(prev[n].counter) !== LEAVE);
+        if (!todo.length) { showToast('Nothing to copy'); return; }
+        if (!confirm('Copy yesterday\'s duty to ' + todo.length + ' name(s)?\n\nLeave is not copied. Saved duty is locked, and only the Owner can change it.')) return;
+        for (const n of todo) {
+          const r = await saveDutyEntry(code, state.date, n, { counter: normCounter(prev[n].counter), shift: prev[n].shift || null });
+          if (r === null) break;
+        }
+        showToast('Copied yesterday\'s duty');
+        render();
       });
     }
     if (state.tab === 'history') {
@@ -415,9 +487,7 @@
   }
 
   function shiftDate(delta) {
-    const d = new Date(state.date + 'T00:00:00');
-    d.setDate(d.getDate() + delta);
-    state.date = d.toISOString().slice(0, 10);
+    state.date = addDays(state.date, delta);
   }
 
   async function addOperatorHandler() {
@@ -805,27 +875,15 @@
   function printReport() {
     if (!lastReport) { showToast('Nothing to print yet'); return; }
     const { stationName, month, cols, rowsData } = lastReport;
-    const monthLabel = new Date(month + '-01T00:00:00').toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
-    const theadCols = cols.map(c => `<th>${esc(counterLabel(c))}</th>`).join('');
-    const tbody = rowsData.length ? rowsData.map(r => {
-      const [op, ...vals] = r;
-      const total = vals[vals.length - 1];
-      const mids = vals.slice(0, -1).map(v => `<td>${v || '—'}</td>`).join('');
-      return `<tr><td style="text-align:left;font-weight:700;">${esc(op)}</td>${mids}<td style="font-weight:800;">${total}</td></tr>`;
-    }).join('') : `<tr><td colspan="${cols.length + 2}">No data</td></tr>`;
-    document.getElementById('printArea').innerHTML = `
-      <div class="print-only" style="font-family:Arial,sans-serif;padding:24px;">
-        <h2 style="margin:0 0 2px;">${esc(stationName)} — Duty Roster Monthly Report</h2>
-        <div style="color:#555;margin-bottom:16px;">${esc(monthLabel)}</div>
-        <table style="width:100%;border-collapse:collapse;font-size:11px;">
-          <thead><tr style="background:#14213D;color:#fff;">
-            <th style="border:1px solid #ccc;padding:5px;text-align:left;">Operator</th>${theadCols}
-            <th style="border:1px solid #ccc;padding:5px;">Total days</th>
-          </tr></thead>
-          <tbody>${tbody.replace(/<td/g, '<td style="border:1px solid #ccc;padding:5px;text-align:center;"')}</tbody>
-        </table>
-      </div>`;
-    setTimeout(() => { window.print(); }, 50);
+    const headers = ['Operator', ...cols.map(counterLabel), 'Total days'];
+    const rows = rowsData.map(r => r.slice());
+    if (rows.length) {
+      const totals = ['Total'];
+      for (let i = 1; i < headers.length; i++) totals.push(rows.reduce((t, r) => t + (Number(r[i]) || 0), 0));
+      rows.push(totals);
+    }
+    printTable(stationName + ' — Monthly Duty Report', monthLabelOf(month), headers, rows, true,
+      ['name', ...cols.map(kindOfCounter), 't'], rows.length > 0);
   }
 
   function downloadReportCSV() {
@@ -854,25 +912,9 @@
   function printCounterReport() {
     if (!lastCounterReport) { showToast('Nothing to print yet'); return; }
     const { stationName, month, counter, rows } = lastCounterReport;
-    const monthLabel = new Date(month + '-01T00:00:00').toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
-    const tbody = rows.length ? rows.map((r, i) =>
-      `<tr><td>${i + 1}</td><td style="text-align:left;font-weight:700;">${esc(r.op)}</td><td style="font-weight:800;">${r.days}</td><td style="text-align:left;">${esc(r.subParts.join(' · '))}</td></tr>`
-    ).join('') : `<tr><td colspan="4">No data</td></tr>`;
-    document.getElementById('printArea').innerHTML = `
-      <div class="print-only" style="font-family:Arial,sans-serif;padding:24px;">
-        <h2 style="margin:0 0 2px;">${esc(stationName)} — ${esc(counter)} Duty Ranking</h2>
-        <div style="color:#555;margin-bottom:16px;">${esc(monthLabel)}</div>
-        <table style="width:100%;border-collapse:collapse;font-size:12px;">
-          <thead><tr style="background:#14213D;color:#fff;">
-            <th style="border:1px solid #ccc;padding:5px;">#</th>
-            <th style="border:1px solid #ccc;padding:5px;text-align:left;">Operator</th>
-            <th style="border:1px solid #ccc;padding:5px;">Days</th>
-            <th style="border:1px solid #ccc;padding:5px;text-align:left;">Shift split</th>
-          </tr></thead>
-          <tbody>${tbody.replace(/<td/g, '<td style="border:1px solid #ccc;padding:5px;text-align:center;"')}</tbody>
-        </table>
-      </div>`;
-    setTimeout(() => { window.print(); }, 50);
+    const k = kindOfCounter(state.selectedCounter || counter);
+    printTable(stationName + ' — ' + counter + ' Duty Ranking', monthLabelOf(month), ['#', 'Operator', 'Days', 'Shift split'],
+      rows.map((r, i) => [i + 1, r.op, r.days, r.subParts.join(' · ')]), false, ['x', 'name', k, 'x'], false);
   }
 
   function downloadCounterReportCSV() {
@@ -900,21 +942,47 @@
   }
 
   // ---------- generic print / CSV helpers (used by Shifts and Leave reports) ----------
-  function printTable(title, subtitle, headers, rows, landscape) {
-    const cell = 'border:1px solid #ccc;padding:5px;';
-    const th = headers.map((h, i) => `<th style="${cell}${i === 0 ? 'text-align:left;' : ''}">${esc(h)}</th>`).join('');
-    const tb = rows.length ? rows.map(r => '<tr>' + r.map((v, i) =>
-      `<td style="${cell}${i === 0 ? 'text-align:left;font-weight:700;' : 'text-align:center;'}">${esc(v)}</td>`).join('') + '</tr>').join('')
-      : `<tr><td colspan="${headers.length}" style="${cell}">No data</td></tr>`;
+  // Colored, bordered, large-print report. kinds[i] colors column i:
+  // name (left, bold), m / e / n / r / l (morning, evening, night, rest, leave), t (total), x (plain).
+  function printTable(title, subtitle, headers, rows, landscape, kinds, hasTotalRow) {
+    const fs = landscape ? 15 : 18;
+    const css = `<style>
+      @page{size:${landscape ? 'landscape' : 'portrait'};margin:10mm;}
+      .pr,.pr *{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+      .pr{font-family:Arial,Helvetica,sans-serif;color:#1B2333;padding:4px;}
+      .pr h1{margin:0;font-size:30px;color:#14213D;}
+      .pr .sub{font-size:19px;color:#5B6784;margin:4px 0 16px;font-weight:700;}
+      .pr table{width:100%;border-collapse:collapse;font-size:${fs}px;}
+      .pr th,.pr td{border:1.5px solid #5B6784;padding:${landscape ? 9 : 12}px 7px;text-align:center;}
+      .pr th{color:#fff;font-size:${fs - 1}px;background:#14213D;}
+      .pr td{font-weight:700;}
+      .pr th.k-name,.pr td.k-name{text-align:left;font-weight:800;white-space:nowrap;}
+      .pr tr:nth-child(even) td.k-name,.pr tr:nth-child(even) td.k-x{background:#F2F5FA;}
+      .pr th.k-m{background:#E5951F;} .pr td.k-m{background:#FFF1DA;color:#8A5200;}
+      .pr th.k-e{background:#7A4CB5;} .pr td.k-e{background:#EFE5FA;color:#5E348F;}
+      .pr th.k-n{background:#2E4A9E;} .pr td.k-n{background:#E3E9FA;color:#243F8C;}
+      .pr th.k-r{background:#2F9C8E;} .pr td.k-r{background:#DDF3EF;color:#1D6F64;}
+      .pr th.k-l{background:#D64545;} .pr td.k-l{background:#FCE3E3;color:#A62B2B;}
+      .pr td.k-t{background:#14213D;color:#fff;font-weight:800;}
+      .pr td.z{background:#fff !important;color:#B0B7C6 !important;font-weight:600;}
+      .pr tr.tot td{background:#14213D !important;color:#fff !important;font-weight:800;}
+      .pr .foot{margin-top:12px;font-size:13px;color:#5B6784;}
+    </style>`;
+    const k = i => (kinds && kinds[i]) || (i === 0 ? 'name' : 'x');
+    const th = headers.map((h, i) => `<th class="k-${k(i)}">${esc(h)}</th>`).join('');
+    const tb = rows.length ? rows.map((r, ri) => {
+      const tot = hasTotalRow && ri === rows.length - 1;
+      return `<tr${tot ? ' class="tot"' : ''}>` + r.map((v, i) => {
+        const zero = (v === 0 || v === '0') && k(i) !== 'name';
+        return `<td class="k-${k(i)}${zero ? ' z' : ''}">${zero ? '–' : esc(v)}</td>`;
+      }).join('') + '</tr>';
+    }).join('') : `<tr><td colspan="${headers.length}">No data</td></tr>`;
     document.getElementById('printArea').innerHTML = `
-      <div class="print-only" style="font-family:Arial,sans-serif;padding:24px;">
-        <style>@page{size:${landscape ? 'landscape' : 'portrait'};}</style>
-        <h2 style="margin:0 0 2px;">${esc(title)}</h2>
-        <div style="color:#555;margin-bottom:16px;">${esc(subtitle)}</div>
-        <table style="width:100%;border-collapse:collapse;font-size:12px;">
-          <thead><tr style="background:#14213D;color:#fff;">${th}</tr></thead>
-          <tbody>${tb}</tbody>
-        </table>
+      <div class="print-only pr">${css}
+        <h1>${esc(title)}</h1>
+        <div class="sub">${esc(subtitle)}</div>
+        <table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table>
+        <div class="foot">Generated ${esc(new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))}</div>
       </div>`;
     setTimeout(() => { window.print(); }, 50);
   }
@@ -949,7 +1017,7 @@
     if (!lastShiftReport) { showToast('Nothing to print yet'); return; }
     const r = lastShiftReport;
     printTable(r.stationName + ' — Shift Summary', monthLabelOf(r.month), SHIFT_HEAD,
-      shiftRows(r).map(row => row.map((v, i) => (i > 0 && v === 0) ? '—' : v)), false);
+      shiftRows(r), false, ['name', 'm', 'e', 'n', 't', 'r', 'l'], true);
   }
   function downloadShiftReportCSV() {
     if (!lastShiftReport) { showToast('Nothing to download yet'); return; }
@@ -966,7 +1034,7 @@
     if (!lastLeaveReport) { showToast('Nothing to print yet'); return; }
     const r = lastLeaveReport;
     printTable(r.stationName + ' — ' + r.kind + ' Summary', 'Calendar year ' + r.year, ['Operator', ...MONTH_ABBR, 'Year'],
-      leaveRows(r).map(row => row.map((v, i) => (i > 0 && v === 0) ? '—' : v)), true);
+      leaveRows(r), true, ['name', ...MONTH_ABBR.map(() => (r.kind === LEAVE ? 'l' : 'r')), 't'], true);
   }
   function downloadLeaveReportCSV() {
     if (!lastLeaveReport) { showToast('Nothing to download yet'); return; }
@@ -977,7 +1045,13 @@
   // ---------- polling for a "real time" feel ----------
   function startPoll() {
     stopPoll();
-    pollTimer = setInterval(() => { if (state.screen === 'admin' || state.screen === 'owner') render(); }, 6000);
+    pollTimer = setInterval(() => {
+      if (state.screen !== 'admin' && state.screen !== 'owner') return;
+      if (state.pickOp) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) return;
+      render();
+    }, 6000);
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 

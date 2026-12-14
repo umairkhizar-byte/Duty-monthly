@@ -145,3 +145,15 @@ app icon updates itself automatically the next time their phone has a connection
 - **Leave / Rest tab** - pick station, year, and Leave or REST: a Jan-Dec table per operator
   with a yearly total, so monthly and calendar-year counts are visible at once. Print and CSV included.
 - If phones still show the old version, close the app fully and reopen it once while online.
+
+## Version 3 - easier duty entry and colorful reports
+
+- **Duty entry:** the Today's Duty tab is now a list of names with a progress bar. Tap a name, tap one
+  colored tile (A&E and Lab have Morning / Evening / Night buttons), then "Save and go to next name".
+  REST and Leave are tiles too.
+- **Copy yesterday's duty** button fills every unassigned name from the previous day (Leave is not copied).
+- Saved duty stays locked: admins cannot overwrite it, only the Owner can delete it.
+- **Reports** print in larger text, with borders, a color per column (Morning amber, Evening purple,
+  Night blue, REST teal, Leave red) and a totals row.
+- Fixed: the date arrows and "+1 Week / +1 Month" could land a day off in Pakistan time.
+- Fixed: a half-finished selection was wiped by the 6-second auto-refresh.
