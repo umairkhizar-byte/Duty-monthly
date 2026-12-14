@@ -165,3 +165,17 @@ app icon updates itself automatically the next time their phone has a connection
 - Reports are drawn as a single color image, so they print in full color on **one page** regardless of the
   browser's "Background graphics" setting. The text size adjusts to fit even the largest station.
 - When printing, choose **Color** (not Black and white) and untick **Headers and footers** in the print dialog.
+
+## Version 5
+
+**Smoother duty entry**
+- Screens now read from live Firestore listeners kept in memory, so tapping a name opens the picker instantly instead of waiting on the network.
+- Saving is instant: the next name appears at once and the database write finishes in the background. If it fails, the entry is rolled back with a message; if someone else already assigned that person, it is not overwritten.
+- Fixed a race where a slow refresh could repaint the screen over a half-finished selection.
+- Admin screens update in real time (no polling); the Owner console refreshes every 30 s.
+
+**Change / delete requests**
+- Saved duty stays locked. An Admin taps a saved name and chooses **Change this duty** or **Delete this duty**, gives a reason, and sends it to the Owner (⏳ shows while pending; it can be withdrawn).
+- The Owner has a new **Requests** tab with a pending count. **Approve** applies the change to the duty in one transaction; **Reject** leaves it as is.
+- New Firestore collection: `requests` (station, date, op, kind, current, proposed, reason, status, createdAt, decidedAt).
+- Service worker cache bumped to v5.

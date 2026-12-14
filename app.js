@@ -41,7 +41,8 @@
     date: todayISO(), reportMonth: monthISO(), reportStation: 'Mtn',
     selectedCounter: null,
     reportYear: todayISO().slice(0, 4), leaveKind: null,
-    pickOp: null, pickSel: null
+    pickOp: null, pickSel: null,
+    reqOp: null, reqKind: null, reqReason: ''
   };
   let pollTimer = null;
   let lastReport = null;
@@ -83,20 +84,80 @@
     try { await db.collection('duty').doc(code + '_' + date).set({ entries: obj }); }
     catch (e) { console.error(e); showToast('Could not save — check your connection'); }
   }
-  // Saves one operator's duty. Returns true if saved, false if that operator already has duty
-  // for the date (saved duty is locked), or null if the save failed.
+  // Saves one operator's duty. The screen updates at once; the database write (a transaction that
+  // refuses to overwrite a saved entry) finishes in the background. Returns true, or false if the
+  // operator already has duty saved for that date.
   async function saveDutyEntry(code, date, op, value) {
-    const ref = db.collection('duty').doc(code + '_' + date);
+    const key = code + '_' + date;
+    const cached = live.duty[key];
+    if (cached && cached[op]) return false;
+    live.duty[key] = Object.assign({}, cached || {}, { [op]: value });
+    const ref = db.collection('duty').doc(key);
+    db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const entries = snap.exists ? ((snap.data() || {}).entries || {}) : {};
+      if (entries[op]) return false;
+      entries[op] = value;
+      tx.set(ref, { entries });
+      return true;
+    }).then(saved => {
+      if (saved === false) { showToast(op + ' was already assigned by someone else'); scheduleRender(); }
+    }).catch(e => {
+      console.error(e);
+      showToast('Could not save ' + op + ' — check your connection');
+      const c = live.duty[key];
+      if (c && c[op] === value) { const n = Object.assign({}, c); delete n[op]; live.duty[key] = n; }
+      scheduleRender();
+    });
+    return true;
+  }
+
+  // ---------- change / delete requests ----------
+  function dutyText(d) {
+    if (!d) return '';
+    const c = normCounter(d.counter);
+    return counterLabel(c) + (SHIFT_COUNTERS.includes(c) && d.shift ? ' · ' + d.shift : '');
+  }
+  function describeRequest(r) {
+    return r.kind === 'delete' ? 'Delete ' + dutyText(r.current) : 'Change ' + dutyText(r.current) + ' → ' + dutyText(r.proposed);
+  }
+  function createRequest(code, date, op, kind, current, proposed, reason) {
+    const id = code + '_' + date + '_' + Date.now();
+    const doc = { station: code, date, op, kind, current: { counter: normCounter(current.counter), shift: current.shift || null },
+      proposed: proposed || null, reason, status: 'pending', createdAt: Date.now() };
+    live.reqs[code] = (live.reqs[code] || []).concat([Object.assign({ id }, doc)]);
+    db.collection('requests').doc(id).set(doc).catch(e => {
+      console.error(e); showToast('Could not send the request — check your connection');
+      live.reqs[code] = (live.reqs[code] || []).filter(r => r.id !== id); scheduleRender();
+    });
+  }
+  function withdrawRequest(code, id) {
+    live.reqs[code] = (live.reqs[code] || []).map(r => r.id === id ? Object.assign({}, r, { status: 'withdrawn' }) : r);
+    db.collection('requests').doc(id).set({ status: 'withdrawn', decidedAt: Date.now() }, { merge: true })
+      .catch(e => { console.error(e); showToast('Could not withdraw — check your connection'); });
+  }
+  // Owner: approve applies the change to the duty record and marks the request, in one transaction.
+  async function decideRequest(req, approve) {
+    const rref = db.collection('requests').doc(req.id);
+    const dref = db.collection('duty').doc(req.station + '_' + req.date);
     try {
-      return await db.runTransaction(async tx => {
-        const snap = await tx.get(ref);
-        const entries = snap.exists ? ((snap.data() || {}).entries || {}) : {};
-        if (entries[op]) return false;
-        entries[op] = value;
-        tx.set(ref, { entries });
-        return true;
+      await db.runTransaction(async tx => {
+        const rs = await tx.get(rref);
+        if (!rs.exists || rs.data().status !== 'pending') throw new Error('already-decided');
+        let entries = null;
+        if (approve) {
+          const ds = await tx.get(dref);
+          entries = ds.exists ? ((ds.data() || {}).entries || {}) : {};
+          if (req.kind === 'delete') delete entries[req.op]; else entries[req.op] = req.proposed;
+        }
+        if (approve) tx.set(dref, { entries });
+        tx.set(rref, { status: approve ? 'approved' : 'rejected', decidedAt: Date.now() }, { merge: true });
       });
-    } catch (e) { console.error(e); showToast('Could not save — check your connection'); return null; }
+      showToast(approve ? 'Approved — duty updated' : 'Request rejected');
+    } catch (e) {
+      console.error(e);
+      showToast(e && e.message === 'already-decided' ? 'This request was already handled' : 'Could not complete — check your connection');
+    }
   }
   async function getStationPin(code) {
     try {
@@ -175,18 +236,72 @@
     return { ops, byOp };
   }
 
+  // ---------- live data (Firestore listeners) ----------
+  // Screens are drawn straight from this in-memory copy, so taps never wait on the network.
+  // Listeners keep it current in real time; saves update it first and sync in the background.
+  const live = { ops: {}, duty: {}, reqs: {}, ownerReqs: null, unsubs: {} };
+  let renderTimer = null;
+  let renderSeq = 0;
+
+  function scheduleRender() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+      if (state.screen !== 'admin' && state.screen !== 'owner') return;
+      if (state.pickOp) return;
+      if (state.reqOp && (state.reqKind === 'delete' || state.reqKind === 'amend')) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA')) return;
+      render();
+    }, 60);
+  }
+  function watch(key, source, onSnap) {
+    if (live.unsubs[key]) return;
+    live.unsubs[key] = source.onSnapshot(snap => { onSnap(snap); scheduleRender(); }, err => console.error('listener', key, err));
+  }
+  function ensureAdminWatchers(code) {
+    watch('ops:' + code, db.collection('operators').doc(code), snap => { live.ops[code] = snap.exists ? (snap.data().names || []) : []; });
+    const wanted = [state.date, addDays(state.date, -1)];
+    wanted.forEach(d => {
+      const key = code + '_' + d;
+      watch('duty:' + key, db.collection('duty').doc(key), snap => { live.duty[key] = snap.exists ? (snap.data().entries || {}) : {}; });
+    });
+    Object.keys(live.unsubs).forEach(k => {
+      if (k.indexOf('duty:' + code + '_') === 0 && !wanted.some(d => k === 'duty:' + code + '_' + d)) {
+        live.unsubs[k](); delete live.unsubs[k]; delete live.duty[k.slice(5)];
+      }
+    });
+    watch('reqs:' + code, db.collection('requests').where('station', '==', code), snap => {
+      const arr = []; snap.forEach(d => arr.push(Object.assign({ id: d.id }, d.data()))); live.reqs[code] = arr;
+    });
+  }
+  function ensureOwnerWatchers() {
+    watch('ownerReqs', db.collection('requests').orderBy('createdAt', 'desc').limit(100), snap => {
+      const arr = []; snap.forEach(d => arr.push(Object.assign({ id: d.id }, d.data()))); live.ownerReqs = arr;
+    });
+  }
+  const dutyOf = (code, date) => live.duty[code + '_' + date];
+  function pendingFor(code, date, op) {
+    return (live.reqs[code] || []).find(r => r.status === 'pending' && r.date === date && r.op === op);
+  }
+
   // ---------- render root ----------
   async function render() {
+    const seq = ++renderSeq;   // a slower, older render must never paint over a newer one
     const app = document.getElementById('app');
     if (state.screen === 'home') { app.innerHTML = renderHome(); bindHome(); return; }
-    if (state.screen === 'admin-gate') { app.innerHTML = await renderAdminGate(); bindAdminGate(); return; }
+    if (state.screen === 'admin-gate') { app.innerHTML = await renderAdminGate(); if (seq !== renderSeq) return; bindAdminGate(); return; }
     if (state.screen === 'admin') {
       const html = await renderAdmin();
+      if (seq !== renderSeq) return;
       if (state.screen === 'admin') { app.innerHTML = html; bindAdmin(); } else { render(); }
       return;
     }
     if (state.screen === 'owner-gate') { app.innerHTML = renderOwnerGate(); bindOwnerGate(); return; }
-    if (state.screen === 'owner') { app.innerHTML = await renderOwner(); bindOwner(); return; }
+    if (state.screen === 'owner') {
+      const html = await renderOwner();
+      if (seq !== renderSeq) return;
+      app.innerHTML = html; bindOwner(); return;
+    }
   }
 
   function topbar(title, sub, showBack) {
@@ -258,24 +373,32 @@
   async function renderAdmin() {
     if (!state.stationUnlocked) { state.screen = 'admin-gate'; return renderAdminGate(); }
     const code = state.station, st = stationOf(code);
+    ensureAdminWatchers(code);
+    if (state.tab === 'duty' && state.reqOp) { const html = renderRequestScreen(code); if (html) return html; }
     if (state.tab === 'duty' && state.pickOp) return renderPicker(code);
+    const pendCount = (live.reqs[code] || []).filter(r => r.status === 'pending').length;
     const tabsHtml = `<div class="tabs">
         <button class="tab ${state.tab === 'duty' ? 'active' : ''}" data-tab="duty">Today's Duty</button>
         <button class="tab ${state.tab === 'operators' ? 'active' : ''}" data-tab="operators">Operators</button>
         <button class="tab ${state.tab === 'history' ? 'active' : ''}" data-tab="history">History</button>
+        <button class="tab ${state.tab === 'requests' ? 'active' : ''}" data-tab="requests">Requests${pendCount ? ' (' + pendCount + ')' : ''}</button>
         <button class="tab ${state.tab === 'settings' ? 'active' : ''}" data-tab="settings">PIN</button>
       </div>`;
     let body = '';
-    if (state.tab === 'operators') body = await renderOperatorsTab(code);
-    else if (state.tab === 'duty') body = await renderDutyTab(code);
+    if (state.tab === 'operators') body = renderOperatorsTab(code);
+    else if (state.tab === 'duty') body = renderDutyTab(code);
+    else if (state.tab === 'requests') body = renderRequestsTab(code);
     else if (state.tab === 'settings') body = await renderAdminSettingsTab(code);
-    else body = await renderHistoryTab(code);
+    else body = renderHistoryTab(code);
     return topbar(st.name + ' Admin', st.code.toUpperCase() + ' station', true) +
       `<div class="container">${tabsHtml}${body}</div>`;
   }
 
-  async function renderOperatorsTab(code) {
-    const ops = await getOperators(code);
+  const LOADING = `<div class="card"><div class="empty">Loading… if this stays, check your connection.</div></div>`;
+
+  function renderOperatorsTab(code) {
+    const ops = live.ops[code];
+    if (!ops) return LOADING;
     const rows = ops.length ? ops.map(n => `
       <div class="op-row"><div class="op-name">${esc(n)}</div>
         <button class="op-remove" data-remove="${esc(n)}">✕</button></div>`).join('')
@@ -302,24 +425,25 @@
     const c = normCounter(entry.counter);
     let k = kindOfCounter(c);
     if (SHIFT_COUNTERS.includes(c)) k = entry.shift === 'Morning' ? 'm' : entry.shift === 'Evening' ? 'e' : 'n';
-    const label = counterLabel(c) + (SHIFT_COUNTERS.includes(c) && entry.shift ? ' · ' + entry.shift : '');
-    return `<span class="tag ${k}">${esc(label)}</span>`;
+    return `<span class="tag ${k}">${esc(dutyText(entry))}</span>`;
   }
 
-  async function renderDutyTab(code) {
-    const ops = await getOperators(code);
-    const duty = await getDuty(code, state.date);
+  function renderDutyTab(code) {
+    const ops = live.ops[code];
+    const duty = dutyOf(code, state.date);
+    if (!ops || !duty) return LOADING;
     if (!ops.length) {
       return `<div class="card"><div class="empty">Add operators first in the Operators tab before entering duty.</div></div>`;
     }
+    const prev = dutyOf(code, addDays(state.date, -1)) || {};
     const done = ops.filter(n => duty[n]).length;
     const pct = Math.round(done / ops.length * 100);
-    const prev = await getDuty(code, addDays(state.date, -1));
     const copyable = ops.filter(n => !duty[n] && prev[n] && normCounter(prev[n].counter) !== LEAVE).length;
     const rows = ops.map(n => {
       const e = duty[n];
       if (e) {
-        return `<button class="op locked" type="button" data-locked="${esc(n)}"><span class="av">${esc(initials(n))}</span><span class="nm">${esc(n)}</span>${dutyBadge(e)}<span class="lockmark">✓</span></button>`;
+        const pend = pendingFor(code, state.date, n);
+        return `<button class="op locked" type="button" data-locked="${esc(n)}"><span class="av">${esc(initials(n))}</span><span class="nm">${esc(n)}</span>${dutyBadge(e)}<span class="lockmark">${pend ? '⏳' : '✓'}</span></button>`;
       }
       return `<button class="op todo" type="button" data-pick="${esc(n)}"><span class="av">${esc(initials(n))}</span><span class="nm">${esc(n)}</span><span class="tag todo">Tap to assign</span></button>`;
     }).join('');
@@ -336,24 +460,17 @@
       <div class="prog-label"><b>${done} of ${ops.length} done</b><span>Tap a name to assign duty</span></div>
       <div class="prog"><i style="width:${pct}%"></i></div>
       ${copyable ? `<button class="same" type="button" id="btnCopyPrev">Copy yesterday's duty for ${copyable} name${copyable === 1 ? '' : 's'}</button>` : ''}
-      ${rows}`;
+      ${rows}
+      <div class="hint">✓ saved · ⏳ change requested. To fix a saved duty, tap it and send a request to the Owner.</div>`;
   }
 
-  function renderPicker(code) {
-    const st = stationOf(code);
-    const op = state.pickOp;
-    const sel = state.pickSel;
+  function gridHtml(sel) {
     const isSel = (c, s) => sel && sel.counter === c && (sel.shift || null) === (s || null);
     const tile = (c, cls) => `<button class="tile ${cls}${isSel(c, null) ? ' sel' : ''}" type="button" data-c="${esc(c)}">${esc(counterLabel(c))}</button>`;
     const twoShift = SHIFT_COUNTERS.map(c => `<div class="wide"><div class="t">${esc(c)}</div><div class="shifts">${SHIFTS.map(s =>
       `<button class="sh ${s.toLowerCase()}${isSel(c, s) ? ' sel' : ''}" type="button" data-c="${esc(c)}" data-s="${s}">${s}</button>`).join('')}</div></div>`).join('');
     const morningOrder = ['Candidates', 'MDC', 'Panel', 'IPD Billing', 'Refund'];
-    const dateLabel = new Date(state.date + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-    return topbar(st.name + ' Admin', 'Assign duty', true) + `
-      <div class="container">
-        <button class="btn btn-ghost btn-sm" id="btnPickBack" style="margin-bottom:12px;">← Back to list</button>
-        <div class="pick-h"><b>${esc(op)}</b><small>${esc(dateLabel)} · tap one duty, then save</small></div>
-        <div class="grid">
+    return `<div class="grid">
           <div class="sec">Two-shift counters</div>
           ${twoShift}
           <div class="sec">Morning counters</div>
@@ -363,21 +480,95 @@
           <div class="sec">Off duty</div>
           ${tile(REST, 'rest')}
           ${tile(LEAVE, 'leave')}
-        </div>
+        </div>`;
+  }
+  const longDate = d => new Date(d + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+
+  function renderPicker(code) {
+    const st = stationOf(code), op = state.pickOp, sel = state.pickSel;
+    return topbar(st.name + ' Admin', 'Assign duty', true) + `
+      <div class="container">
+        <button class="btn btn-ghost btn-sm" id="btnPickBack" style="margin-bottom:12px;">← Back to list</button>
+        <div class="pick-h"><b>${esc(op)}</b><small>${esc(longDate(state.date))} · tap one duty, then save</small></div>
+        ${gridHtml(sel)}
         <div class="savebar">
-          <div class="chosen" id="chosen">${sel ? 'Selected: ' + esc(counterLabel(sel.counter) + (sel.shift ? ' · ' + sel.shift : '')) : 'Nothing selected yet'}</div>
+          <div class="chosen" id="chosen">${sel ? 'Selected: ' + esc(dutyText(sel)) : 'Nothing selected yet'}</div>
           <button class="save" type="button" id="btnPickSave" ${sel ? '' : 'disabled'}>Save and go to next name</button>
         </div>
       </div>`;
   }
 
-  async function renderHistoryTab(code) {
-    const duty = await getDuty(code, state.date);
+  // Request screen: ask the Owner to delete or change a saved duty.
+  function renderRequestScreen(code) {
+    const st = stationOf(code), op = state.reqOp;
+    const cur = (dutyOf(code, state.date) || {})[op];
+    if (!cur) { state.reqOp = null; state.reqKind = null; return null; }
+    const pend = pendingFor(code, state.date, op);
+    let body;
+    if (pend) {
+      state.reqKind = 'pending';
+      body = `<div class="card"><h3>Waiting for the Owner</h3>
+          <div class="req-line">${esc(describeRequest(pend))}</div>
+          <div class="req-reason">“${esc(pend.reason)}”</div>
+          <button class="btn btn-ghost" id="btnWithdraw" data-id="${esc(pend.id)}" style="width:100%;margin-top:12px;">Withdraw this request</button>
+        </div>`;
+    } else if (!state.reqKind || state.reqKind === 'pending') {
+      state.reqKind = null;
+      body = `<div class="card"><h3>What needs to change?</h3>
+          <button class="opt amend" type="button" id="btnReqAmend">Change this duty</button>
+          <button class="opt delete" type="button" id="btnReqDelete">Delete this duty</button>
+          <div class="hint">The duty stays as it is until the Owner approves your request.</div>
+        </div>`;
+    } else {
+      const grid = state.reqKind === 'amend' ? `<div class="cap-label">Change to</div>${gridHtml(state.pickSel)}` : '';
+      const ready = state.reqReason.trim().length >= 3 && (state.reqKind === 'delete' || state.pickSel);
+      body = `${grid}
+        <div class="card" style="margin-top:14px;">
+          <h3>Reason for the Owner</h3>
+          <textarea class="field" id="reqReason" rows="3" maxlength="200" placeholder="e.g. Entered by mistake, operator swapped duty">${esc(state.reqReason)}</textarea>
+        </div>
+        <div class="savebar">
+          <button class="save ${state.reqKind === 'delete' ? 'danger' : ''}" type="button" id="btnReqSend" ${ready ? '' : 'disabled'}>Send request to Owner</button>
+        </div>`;
+    }
+    return topbar(st.name + ' Admin', 'Request a change', true) + `
+      <div class="container">
+        <button class="btn btn-ghost btn-sm" id="btnReqBack" style="margin-bottom:12px;">← Back</button>
+        <div class="pick-h"><b>${esc(op)}</b><small>${esc(longDate(state.date))} · now: ${esc(dutyText(cur))}</small></div>
+        ${body}
+      </div>`;
+  }
+
+  const STATUS_LABEL = { pending: 'Waiting', approved: 'Approved', rejected: 'Rejected', withdrawn: 'Withdrawn' };
+  function requestCard(r, forOwner) {
+    const when = new Date(r.createdAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+    const who = forOwner ? `<div class="req-sub">${esc((stationOf(r.station) || {}).name || r.station)} · requested ${esc(when)}</div>` : `<div class="req-sub">Requested ${esc(when)}</div>`;
+    let actions = '';
+    if (r.status === 'pending') {
+      actions = forOwner
+        ? `<div class="row-flex" style="margin-top:10px;"><button class="btn btn-primary" style="flex:1;background:var(--ok);" data-approve="${esc(r.id)}">Approve</button><button class="btn btn-ghost" style="flex:1;" data-reject="${esc(r.id)}">Reject</button></div>`
+        : `<div style="margin-top:10px;"><button class="btn btn-ghost btn-sm" data-withdraw="${esc(r.id)}">Withdraw</button></div>`;
+    }
+    return `<div class="req-card ${r.status}">
+        <div class="req-top"><b>${esc(r.op)}</b><span class="chip ${r.status}">${STATUS_LABEL[r.status] || esc(r.status)}</span></div>
+        ${who}
+        <div class="req-line">${esc(longDate(r.date))}: ${esc(describeRequest(r))}</div>
+        <div class="req-reason">“${esc(r.reason)}”</div>
+        ${actions}
+      </div>`;
+  }
+  function renderRequestsTab(code) {
+    const list = (live.reqs[code] || []).slice().sort((a, b) => b.createdAt - a.createdAt);
+    if (!list.length) return `<div class="card"><div class="empty">No requests yet. To change a saved duty, tap it on the Today's Duty tab.</div></div>`;
+    return list.map(r => requestCard(r, false)).join('');
+  }
+
+  function renderHistoryTab(code) {
+    const duty = dutyOf(code, state.date);
+    if (!duty) return LOADING;
     const entries = Object.entries(duty);
-    const lines = entries.length ? entries.map(([n, d]) => {
-      const shiftDot = d.shift ? `<span class="shift-dot dot-${d.shift}"></span>${d.shift} · ` : '';
-      return `<div class="saved-line"><span>${esc(n)}</span><span class="counter-pill">${shiftDot}${esc(counterLabel(d.counter))}</span></div>`;
-    }).join('') : `<div class="empty">No duty recorded for this date.</div>`;
+    const lines = entries.length ? entries.map(([n, d]) =>
+      `<div class="saved-line"><span>${esc(n)}</span>${dutyBadge(d)}</div>`).join('') : `<div class="empty">No duty recorded for this date.</div>`;
     return `<div class="date-picker-row">
         <button class="btn btn-ghost btn-sm" id="histBack">‹</button>
         <input type="date" class="field" id="histDate" value="${state.date}"/>
@@ -399,45 +590,82 @@
       </div>`;
   }
 
-  function bindAdmin() {
-    document.getElementById('btnBack').addEventListener('click', () => { stopPoll(); state.pickOp = null; state.pickSel = null; state.screen = 'home'; render(); });
-    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { state.tab = t.dataset.tab; state.pickOp = null; state.pickSel = null; render(); }));
+  function bindTileGrid(after) {
+    document.querySelectorAll('[data-c]').forEach(b => b.addEventListener('click', () => {
+      state.pickSel = { counter: b.dataset.c, shift: b.dataset.s || null };
+      document.querySelectorAll('[data-c].sel').forEach(x => x.classList.remove('sel'));
+      b.classList.add('sel');
+      after();
+    }));
+  }
+  function resetEntryState() { state.pickOp = null; state.pickSel = null; state.reqOp = null; state.reqKind = null; state.reqReason = ''; }
 
-    if (state.tab === 'operators') {
+  function bindAdmin() {
+    document.getElementById('btnBack').addEventListener('click', () => { stopPoll(); resetEntryState(); state.screen = 'home'; render(); });
+    document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { state.tab = t.dataset.tab; resetEntryState(); render(); }));
+    const code = state.station;
+
+    if (state.tab === 'operators' && document.getElementById('btnAddOp')) {
       document.getElementById('btnAddOp').addEventListener('click', addOperatorHandler);
       document.getElementById('newOpName').addEventListener('keydown', e => { if (e.key === 'Enter') addOperatorHandler(); });
-      document.querySelectorAll('[data-remove]').forEach(b => b.addEventListener('click', async () => {
-        const code = state.station; const name = b.dataset.remove;
+      document.querySelectorAll('[data-remove]').forEach(b => b.addEventListener('click', () => {
+        const name = b.dataset.remove;
         if (!confirm('Remove ' + name + ' from the roster? Past duty records are kept, only future entry is removed.')) return;
-        const ops = await getOperators(code);
-        await saveOperators(code, ops.filter(n => n !== name));
-        render();
+        const ops = (live.ops[code] || []).filter(n => n !== name);
+        live.ops[code] = ops; render(); saveOperators(code, ops);
       }));
     }
-    if (state.tab === 'duty' && state.pickOp) {
+
+    if (state.tab === 'duty' && state.reqOp) {
+      const op = state.reqOp;
+      const sendState = () => {
+        const btn = document.getElementById('btnReqSend');
+        if (btn) btn.disabled = !(state.reqReason.trim().length >= 3 && (state.reqKind === 'delete' || state.pickSel));
+      };
+      document.getElementById('btnReqBack').addEventListener('click', () => {
+        if (state.reqKind === 'delete' || state.reqKind === 'amend') { state.reqKind = null; state.pickSel = null; state.reqReason = ''; }
+        else { state.reqOp = null; state.reqKind = null; }
+        render();
+      });
+      const amend = document.getElementById('btnReqAmend'), del = document.getElementById('btnReqDelete');
+      if (amend) amend.addEventListener('click', () => { state.reqKind = 'amend'; state.pickSel = null; state.reqReason = ''; render(); });
+      if (del) del.addEventListener('click', () => { state.reqKind = 'delete'; state.reqReason = ''; render(); });
+      const wd = document.getElementById('btnWithdraw');
+      if (wd) wd.addEventListener('click', () => { withdrawRequest(code, wd.dataset.id); showToast('Request withdrawn'); state.reqOp = null; state.reqKind = null; render(); });
+      if (state.reqKind === 'amend') bindTileGrid(sendState);
+      const ta = document.getElementById('reqReason');
+      if (ta) ta.addEventListener('input', () => { state.reqReason = ta.value; sendState(); });
+      const send = document.getElementById('btnReqSend');
+      if (send) send.addEventListener('click', () => {
+        const cur = (dutyOf(code, state.date) || {})[op];
+        if (!cur) { showToast('That duty no longer exists'); state.reqOp = null; render(); return; }
+        const proposed = state.reqKind === 'amend' ? { counter: state.pickSel.counter, shift: state.pickSel.shift || null } : null;
+        if (proposed && proposed.counter === normCounter(cur.counter) && (proposed.shift || null) === (cur.shift || null)) { showToast('Pick a different duty'); return; }
+        createRequest(code, state.date, op, state.reqKind, cur, proposed, state.reqReason.trim());
+        showToast('Request sent to the Owner');
+        state.reqOp = null; state.reqKind = null; state.reqReason = ''; state.pickSel = null;
+        render();
+      });
+    } else if (state.tab === 'duty' && state.pickOp) {
       document.getElementById('btnPickBack').addEventListener('click', () => { state.pickOp = null; state.pickSel = null; render(); });
-      document.querySelectorAll('[data-c]').forEach(b => b.addEventListener('click', () => {
-        state.pickSel = { counter: b.dataset.c, shift: b.dataset.s || null };
-        document.querySelectorAll('[data-c].sel').forEach(x => x.classList.remove('sel'));
-        b.classList.add('sel');
-        document.getElementById('chosen').textContent = 'Selected: ' + counterLabel(state.pickSel.counter) + (state.pickSel.shift ? ' · ' + state.pickSel.shift : '');
+      bindTileGrid(() => {
+        document.getElementById('chosen').textContent = 'Selected: ' + dutyText(state.pickSel);
         document.getElementById('btnPickSave').disabled = false;
-      }));
+      });
       document.getElementById('btnPickSave').addEventListener('click', async () => {
-        const code = state.station, op = state.pickOp, sel = state.pickSel;
+        const op = state.pickOp, sel = state.pickSel;
         if (!sel) return;
         const ok = await saveDutyEntry(code, state.date, op, { counter: sel.counter, shift: sel.shift });
-        if (ok === null) return;
-        showToast(ok ? 'Saved ' + op + ' — ' + counterLabel(sel.counter) + (sel.shift ? ' (' + sel.shift + ')' : '') : op + ' already has duty saved for this date');
-        const ops = await getOperators(code);
-        const duty = await getDuty(code, state.date);
+        showToast(ok ? 'Saved ' + op + ' — ' + dutyText(sel) : op + ' already has duty saved for this date');
+        const ops = live.ops[code] || [];
+        const duty = dutyOf(code, state.date) || {};
         const idx = ops.indexOf(op);
         const next = [...ops.slice(idx + 1), ...ops.slice(0, Math.max(idx, 0))].find(n => !duty[n]);
         state.pickSel = null; state.pickOp = next || null;
         if (!next) showToast('All operators are done for this date');
         render();
       });
-    } else if (state.tab === 'duty') {
+    } else if (state.tab === 'duty' && document.getElementById('dutyDate')) {
       document.getElementById('dutyDate').addEventListener('change', e => { if (e.target.value) { state.date = e.target.value; render(); } });
       document.getElementById('dateBack').addEventListener('click', () => { shiftDate(-1); render(); });
       document.getElementById('dateFwd').addEventListener('click', () => { shiftDate(1); render(); });
@@ -451,29 +679,32 @@
         window.scrollTo(0, 0);
       }));
       document.querySelectorAll('[data-locked]').forEach(b => b.addEventListener('click', () => {
-        showToast('Already saved. Only the Owner can change it.');
+        state.reqOp = b.dataset.locked; state.reqKind = null; state.reqReason = ''; state.pickSel = null; render();
+        window.scrollTo(0, 0);
       }));
       const copyBtn = document.getElementById('btnCopyPrev');
       if (copyBtn) copyBtn.addEventListener('click', async () => {
-        const code = state.station;
-        const ops = await getOperators(code);
-        const prev = await getDuty(code, addDays(state.date, -1));
-        const cur = await getDuty(code, state.date);
+        const ops = live.ops[code] || [];
+        const prev = dutyOf(code, addDays(state.date, -1)) || {};
+        const cur = dutyOf(code, state.date) || {};
         const todo = ops.filter(n => !cur[n] && prev[n] && normCounter(prev[n].counter) !== LEAVE);
         if (!todo.length) { showToast('Nothing to copy'); return; }
-        if (!confirm('Copy yesterday\'s duty to ' + todo.length + ' name(s)?\n\nLeave is not copied. Saved duty is locked, and only the Owner can change it.')) return;
-        for (const n of todo) {
-          const r = await saveDutyEntry(code, state.date, n, { counter: normCounter(prev[n].counter), shift: prev[n].shift || null });
-          if (r === null) break;
-        }
+        if (!confirm('Copy yesterday\'s duty to ' + todo.length + ' name(s)?\n\nLeave is not copied. Saved duty is locked; to change it later, send a request to the Owner.')) return;
+        for (const n of todo) await saveDutyEntry(code, state.date, n, { counter: normCounter(prev[n].counter), shift: prev[n].shift || null });
         showToast('Copied yesterday\'s duty');
         render();
       });
     }
-    if (state.tab === 'history') {
-      document.getElementById('histDate').addEventListener('change', e => { state.date = e.target.value; render(); });
+
+    if (state.tab === 'history' && document.getElementById('histDate')) {
+      document.getElementById('histDate').addEventListener('change', e => { if (e.target.value) { state.date = e.target.value; render(); } });
       document.getElementById('histBack').addEventListener('click', () => { shiftDate(-1); render(); });
       document.getElementById('histFwd').addEventListener('click', () => { shiftDate(1); render(); });
+    }
+    if (state.tab === 'requests') {
+      document.querySelectorAll('[data-withdraw]').forEach(b => b.addEventListener('click', () => {
+        withdrawRequest(code, b.dataset.withdraw); showToast('Request withdrawn'); render();
+      }));
     }
     if (state.tab === 'settings') {
       document.getElementById('btnSaveStationPin').addEventListener('click', async () => {
@@ -495,12 +726,13 @@
     const name = input.value.trim();
     if (!name) return;
     const code = state.station;
-    const ops = await getOperators(code);
+    const ops = (live.ops[code] || []).slice();
     if (ops.some(n => n.toLowerCase() === name.toLowerCase())) { showToast(name + ' is already on the roster'); return; }
     ops.push(name);
-    await saveOperators(code, ops);
+    live.ops[code] = ops;
     input.value = '';
     render();
+    saveOperators(code, ops);
   }
 
   // ---------- OWNER GATE ----------
@@ -528,20 +760,24 @@
 
   // ---------- OWNER ----------
   async function renderOwner() {
+    ensureOwnerWatchers();
+    const ownerPend = (live.ownerReqs || []).filter(r => r.status === 'pending').length;
     const tabsHtml = `<div class="tabs">
         <button class="tab ${state.tab === 'report' ? 'active' : ''}" data-tab="report">Monthly Report</button>
         <button class="tab ${state.tab === 'counter' ? 'active' : ''}" data-tab="counter">By Counter</button>
         <button class="tab ${state.tab === 'shifts' ? 'active' : ''}" data-tab="shifts">Shifts</button>
         <button class="tab ${state.tab === 'leave' ? 'active' : ''}" data-tab="leave">Leave / Rest</button>
+        <button class="tab ${state.tab === 'requests' ? 'active' : ''}" data-tab="requests">Requests${ownerPend ? ' (' + ownerPend + ')' : ''}</button>
         <button class="tab ${state.tab === 'log' ? 'active' : ''}" data-tab="log">Live Log & Delete</button>
         <button class="tab ${state.tab === 'settings' ? 'active' : ''}" data-tab="settings">Settings</button>
       </div>`;
     let body = '';
-    if (!state.tab || !['report', 'counter', 'shifts', 'leave', 'log', 'settings'].includes(state.tab)) state.tab = 'report';
+    if (!state.tab || !['report', 'counter', 'shifts', 'leave', 'requests', 'log', 'settings'].includes(state.tab)) state.tab = 'report';
     if (state.tab === 'report') body = await renderReportTab();
     else if (state.tab === 'counter') body = await renderCounterReportTab();
     else if (state.tab === 'shifts') body = await renderShiftTab();
     else if (state.tab === 'leave') body = await renderLeaveTab();
+    else if (state.tab === 'requests') body = renderOwnerRequestsTab();
     else if (state.tab === 'log') body = await renderLogTab();
     else body = await renderSettingsTab();
     return topbar('Owner Console', 'All stations · real-time', true) + `<div class="container">${tabsHtml}${body}</div>`;
@@ -739,6 +975,18 @@
       </div>`;
   }
 
+  function renderOwnerRequestsTab() {
+    const all = live.ownerReqs;
+    if (!all) return LOADING;
+    const pending = all.filter(r => r.status === 'pending').sort((a, b) => a.createdAt - b.createdAt);
+    const decided = all.filter(r => r.status !== 'pending').slice(0, 20);
+    const head = pending.length
+      ? `<div class="prog-label"><b>${pending.length} waiting for your decision</b><span>Approving updates the duty at once</span></div>`
+      : `<div class="card"><div class="empty">No requests are waiting.</div></div>`;
+    return head + pending.map(r => requestCard(r, true)).join('') +
+      (decided.length ? `<div class="cap-label" style="margin-top:18px;">Recently decided</div>` + decided.map(r => requestCard(r, true)).join('') : '');
+  }
+
   async function renderLogTab() {
     const stationBtns = STATIONS.map(s => `<option value="${s.code}" ${state.reportStation === s.code ? 'selected' : ''}>${s.name}</option>`).join('');
     const code = state.reportStation;
@@ -820,6 +1068,18 @@
       document.getElementById('repYear').addEventListener('change', e => { state.reportYear = e.target.value; render(); });
       document.querySelectorAll('[data-kind]').forEach(b => b.addEventListener('click', () => { state.leaveKind = b.dataset.kind; render(); }));
       bindReportActions(printLeaveReport, downloadLeaveReportCSV);
+    }
+    if (state.tab === 'requests') {
+      const byId = id => (live.ownerReqs || []).find(r => r.id === id);
+      document.querySelectorAll('[data-approve]').forEach(b => b.addEventListener('click', async () => {
+        const r = byId(b.dataset.approve); if (!r) return;
+        if (r.kind === 'delete' && !confirm('Delete ' + r.op + '\'s duty (' + dutyText(r.current) + ') on ' + r.date + '?')) return;
+        b.disabled = true; await decideRequest(r, true); render();
+      }));
+      document.querySelectorAll('[data-reject]').forEach(b => b.addEventListener('click', async () => {
+        const r = byId(b.dataset.reject); if (!r) return;
+        b.disabled = true; await decideRequest(r, false); render();
+      }));
     }
     if (state.tab === 'log') {
       document.getElementById('logStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
@@ -1110,12 +1370,12 @@
   function startPoll() {
     stopPoll();
     pollTimer = setInterval(() => {
-      if (state.screen !== 'admin' && state.screen !== 'owner') return;
-      if (state.pickOp) return;
+      if (state.screen !== 'owner') return;
+      if (document.hidden) return;
       const ae = document.activeElement;
-      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) return;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA')) return;
       render();
-    }, 6000);
+    }, 30000);
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
