@@ -157,3 +157,11 @@ app icon updates itself automatically the next time their phone has a connection
   Night blue, REST teal, Leave red) and a totals row.
 - Fixed: the date arrows and "+1 Week / +1 Month" could land a day off in Pakistan time.
 - Fixed: a half-finished selection was wiped by the 6-second auto-refresh.
+
+## Version 4 - reports as one-page color images
+
+- Every report (Monthly, By Counter, Shifts, Leave / Rest) now has **Print**, **Download JPG**, (**Share** where the
+  phone supports it) and **CSV** buttons.
+- Reports are drawn as a single color image, so they print in full color on **one page** regardless of the
+  browser's "Background graphics" setting. The text size adjusts to fit even the largest station.
+- When printing, choose **Color** (not Black and white) and untick **Headers and footers** in the print dialog.

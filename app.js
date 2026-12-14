@@ -582,10 +582,7 @@
           <select class="field" id="repStation" style="max-width:180px;">${stationBtns}</select>
           <input type="month" class="field" id="repMonth" value="${state.reportMonth}" style="max-width:170px;"/>
         </div>
-        <div class="report-actions">
-          <button class="btn btn-ghost btn-sm" id="btnPrintReport">🖨️ Print</button>
-          <button class="btn btn-ghost btn-sm" id="btnDownloadReport">⬇ Download CSV</button>
-        </div>
+        ${reportActions()}
         <div class="table-scroll"><table class="summary">${header}${rows}</table></div>
         <div style="font-size:11px;color:var(--muted);margin-top:10px;">Shift breakdown shown under A&E / Lab totals — M = Morning, E = Evening, N = Night.</div>
       </div>`;
@@ -632,10 +629,7 @@
         </div>
         <h3 style="margin-bottom:8px;">Select a counter</h3>
         <div style="display:flex;flex-wrap:wrap;margin-bottom:6px;">${chips}</div>
-        <div class="report-actions">
-          <button class="btn btn-ghost btn-sm" id="btnPrintCounterReport">🖨️ Print</button>
-          <button class="btn btn-ghost btn-sm" id="btnDownloadCounterReport">⬇ Download CSV</button>
-        </div>
+        ${reportActions()}
         <div class="table-scroll">
           <table class="summary">
             <tr><th>#</th><th style="text-align:left;">Operator</th><th>Days</th><th style="text-align:left;">Shift split</th></tr>
@@ -680,10 +674,7 @@
           <select class="field" id="repStation" style="max-width:180px;">${stationBtns}</select>
           <input type="month" class="field" id="repMonth" value="${state.reportMonth}" style="max-width:170px;"/>
         </div>
-        <div class="report-actions">
-          <button class="btn btn-ghost btn-sm" id="btnPrintShift">🖨️ Print</button>
-          <button class="btn btn-ghost btn-sm" id="btnDownloadShift">⬇ Download CSV</button>
-        </div>
+        ${reportActions()}
         <div class="table-scroll">
           <table class="summary">
             <tr><th style="text-align:left;">Operator</th><th>Morning</th><th>Evening</th><th>Night</th><th>Total duty</th><th>REST</th><th>Leave</th></tr>
@@ -742,10 +733,7 @@
           <select class="field" id="repYear" style="max-width:120px;">${yearOpts.join('')}</select>
         </div>
         <div style="display:flex;flex-wrap:wrap;margin-bottom:6px;">${kindChips}</div>
-        <div class="report-actions">
-          <button class="btn btn-ghost btn-sm" id="btnPrintLeave">🖨️ Print</button>
-          <button class="btn btn-ghost btn-sm" id="btnDownloadLeave">⬇ Download CSV</button>
-        </div>
+        ${reportActions()}
         <div class="table-scroll"><table class="summary">${head}${body}</table></div>
         <div style="font-size:11px;color:var(--muted);margin-top:10px;">${esc(kind)} days per month and for the calendar year ${esc(state.reportYear)} (Jan–Dec). Highest first.</div>
       </div>`;
@@ -814,28 +802,24 @@
     if (state.tab === 'report') {
       document.getElementById('repStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
       document.getElementById('repMonth').addEventListener('change', e => { state.reportMonth = e.target.value; render(); });
-      document.getElementById('btnPrintReport').addEventListener('click', printReport);
-      document.getElementById('btnDownloadReport').addEventListener('click', downloadReportCSV);
+      bindReportActions(printReport, downloadReportCSV);
     }
     if (state.tab === 'counter') {
       document.getElementById('repStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
       document.getElementById('repMonth').addEventListener('change', e => { state.reportMonth = e.target.value; render(); });
       document.querySelectorAll('[data-counter]').forEach(b => b.addEventListener('click', () => { state.selectedCounter = b.dataset.counter; render(); }));
-      document.getElementById('btnPrintCounterReport').addEventListener('click', printCounterReport);
-      document.getElementById('btnDownloadCounterReport').addEventListener('click', downloadCounterReportCSV);
+      bindReportActions(printCounterReport, downloadCounterReportCSV);
     }
     if (state.tab === 'shifts') {
       document.getElementById('repStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
       document.getElementById('repMonth').addEventListener('change', e => { state.reportMonth = e.target.value; render(); });
-      document.getElementById('btnPrintShift').addEventListener('click', printShiftReport);
-      document.getElementById('btnDownloadShift').addEventListener('click', downloadShiftReportCSV);
+      bindReportActions(printShiftReport, downloadShiftReportCSV);
     }
     if (state.tab === 'leave') {
       document.getElementById('repStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
       document.getElementById('repYear').addEventListener('change', e => { state.reportYear = e.target.value; render(); });
       document.querySelectorAll('[data-kind]').forEach(b => b.addEventListener('click', () => { state.leaveKind = b.dataset.kind; render(); }));
-      document.getElementById('btnPrintLeave').addEventListener('click', printLeaveReport);
-      document.getElementById('btnDownloadLeave').addEventListener('click', downloadLeaveReportCSV);
+      bindReportActions(printLeaveReport, downloadLeaveReportCSV);
     }
     if (state.tab === 'log') {
       document.getElementById('logStation').addEventListener('change', e => { state.reportStation = e.target.value; render(); });
@@ -872,7 +856,7 @@
   }
 
   // ---------- report print / export ----------
-  function printReport() {
+  function printReport(mode) {
     if (!lastReport) { showToast('Nothing to print yet'); return; }
     const { stationName, month, cols, rowsData } = lastReport;
     const headers = ['Operator', ...cols.map(counterLabel), 'Total days'];
@@ -883,7 +867,7 @@
       rows.push(totals);
     }
     printTable(stationName + ' — Monthly Duty Report', monthLabelOf(month), headers, rows, true,
-      ['name', ...cols.map(kindOfCounter), 't'], rows.length > 0);
+      ['name', ...cols.map(kindOfCounter), 't'], rows.length > 0, mode);
   }
 
   function downloadReportCSV() {
@@ -909,12 +893,12 @@
     showToast('Report downloaded');
   }
 
-  function printCounterReport() {
+  function printCounterReport(mode) {
     if (!lastCounterReport) { showToast('Nothing to print yet'); return; }
     const { stationName, month, counter, rows } = lastCounterReport;
     const k = kindOfCounter(state.selectedCounter || counter);
     printTable(stationName + ' — ' + counter + ' Duty Ranking', monthLabelOf(month), ['#', 'Operator', 'Days', 'Shift split'],
-      rows.map((r, i) => [i + 1, r.op, r.days, r.subParts.join(' · ')]), false, ['x', 'name', k, 'x'], false);
+      rows.map((r, i) => [i + 1, r.op, r.days, r.subParts.join(' · ')]), false, ['x', 'name', k, 'x'], false, mode);
   }
 
   function downloadCounterReportCSV() {
@@ -942,49 +926,129 @@
   }
 
   // ---------- generic print / CSV helpers (used by Shifts and Leave reports) ----------
-  // Colored, bordered, large-print report. kinds[i] colors column i:
-  // name (left, bold), m / e / n / r / l (morning, evening, night, rest, leave), t (total), x (plain).
-  function printTable(title, subtitle, headers, rows, landscape, kinds, hasTotalRow) {
-    const fs = landscape ? 15 : 18;
-    const css = `<style>
-      @page{size:${landscape ? 'landscape' : 'portrait'};margin:10mm;}
-      .pr,.pr *{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
-      .pr{font-family:Arial,Helvetica,sans-serif;color:#1B2333;padding:4px;}
-      .pr h1{margin:0;font-size:30px;color:#14213D;}
-      .pr .sub{font-size:19px;color:#5B6784;margin:4px 0 16px;font-weight:700;}
-      .pr table{width:100%;border-collapse:collapse;font-size:${fs}px;}
-      .pr th,.pr td{border:1.5px solid #5B6784;padding:${landscape ? 9 : 12}px 7px;text-align:center;}
-      .pr th{color:#fff;font-size:${fs - 1}px;background:#14213D;}
-      .pr td{font-weight:700;}
-      .pr th.k-name,.pr td.k-name{text-align:left;font-weight:800;white-space:nowrap;}
-      .pr tr:nth-child(even) td.k-name,.pr tr:nth-child(even) td.k-x{background:#F2F5FA;}
-      .pr th.k-m{background:#E5951F;} .pr td.k-m{background:#FFF1DA;color:#8A5200;}
-      .pr th.k-e{background:#7A4CB5;} .pr td.k-e{background:#EFE5FA;color:#5E348F;}
-      .pr th.k-n{background:#2E4A9E;} .pr td.k-n{background:#E3E9FA;color:#243F8C;}
-      .pr th.k-r{background:#2F9C8E;} .pr td.k-r{background:#DDF3EF;color:#1D6F64;}
-      .pr th.k-l{background:#D64545;} .pr td.k-l{background:#FCE3E3;color:#A62B2B;}
-      .pr td.k-t{background:#14213D;color:#fff;font-weight:800;}
-      .pr td.z{background:#fff !important;color:#B0B7C6 !important;font-weight:600;}
-      .pr tr.tot td{background:#14213D !important;color:#fff !important;font-weight:800;}
-      .pr .foot{margin-top:12px;font-size:13px;color:#5B6784;}
-    </style>`;
+  // ---- Reports are drawn as one color image (canvas). The image prints in full color on ONE page,
+  // downloads as a JPG, and can be shared. Images ignore the browser's "background graphics" setting.
+  const REPORT_COLORS = {
+    m: ['#E5951F', '#FFF1DA', '#8A5200'], e: ['#7A4CB5', '#EFE5FA', '#5E348F'], n: ['#2E4A9E', '#E3E9FA', '#243F8C'],
+    r: ['#2F9C8E', '#DDF3EF', '#1D6F64'], l: ['#D64545', '#FCE3E3', '#A62B2B'], t: ['#14213D', '#14213D', '#FFFFFF'],
+    x: ['#14213D', '#FFFFFF', '#1B2333'], name: ['#14213D', '#FFFFFF', '#1B2333']
+  };
+
+  function buildReportCanvas(title, subtitle, headers, rows, landscape, kinds, hasTotalRow) {
+    const W = landscape ? 2000 : 1400;
+    const pageH = Math.round(landscape ? W / 1.414 : W * 1.414);
+    const pad = Math.round(W * 0.022);
+    const titleSize = Math.round(W * 0.027), subSize = Math.round(W * 0.0155), footSize = Math.round(W * 0.0105);
+    const topBlock = pad + titleSize + Math.round(subSize * 1.9) + Math.round(pad * 0.9);
+    const footBlock = Math.round(footSize * 2.4) + pad;
+    const nRows = rows.length + 1;
+    let rowH = Math.floor((pageH - topBlock - footBlock) / nRows);
+    rowH = Math.max(36, Math.min(rowH, Math.round(W * (landscape ? 0.032 : 0.042))));
+    const H = topBlock + rowH * nRows + footBlock;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const g = cv.getContext('2d');
     const k = i => (kinds && kinds[i]) || (i === 0 ? 'name' : 'x');
-    const th = headers.map((h, i) => `<th class="k-${k(i)}">${esc(h)}</th>`).join('');
-    const tb = rows.length ? rows.map((r, ri) => {
-      const tot = hasTotalRow && ri === rows.length - 1;
-      return `<tr${tot ? ' class="tot"' : ''}>` + r.map((v, i) => {
-        const zero = (v === 0 || v === '0') && k(i) !== 'name';
-        return `<td class="k-${k(i)}${zero ? ' z' : ''}">${zero ? '–' : esc(v)}</td>`;
-      }).join('') + '</tr>';
-    }).join('') : `<tr><td colspan="${headers.length}">No data</td></tr>`;
+    const FONT = 'Arial, Helvetica, sans-serif';
+    const cellFont = Math.min(Math.round(rowH * 0.46), Math.round(W * 0.022));
+    const cellText = (v, i) => ((v === 0 || v === '0') && k(i) !== 'name') ? '–' : String(v);
+
+    g.fillStyle = '#FFFFFF'; g.fillRect(0, 0, W, H);
+    g.textBaseline = 'alphabetic';
+    g.fillStyle = '#14213D'; g.font = 'bold ' + titleSize + 'px ' + FONT;
+    g.fillText(title, pad, pad + titleSize);
+    g.fillStyle = '#E8A33D'; g.fillRect(pad, pad + titleSize + Math.round(subSize * 0.35), Math.round(W * 0.06), Math.max(4, Math.round(W * 0.003)));
+    g.fillStyle = '#5B6784'; g.font = 'bold ' + subSize + 'px ' + FONT;
+    g.fillText(subtitle, pad, pad + titleSize + Math.round(subSize * 1.45) + Math.round(subSize * 0.35));
+
+    // column widths: widest text per column, then stretch to the table width
+    const tableW = W - 2 * pad, cp = Math.round(rowH * 0.4);
+    const nat = headers.map((h, i) => {
+      g.font = 'bold ' + cellFont + 'px ' + FONT;
+      let w = g.measureText(String(h)).width;
+      rows.forEach(r => { w = Math.max(w, g.measureText(cellText(r[i], i)).width); });
+      return w + 2 * cp;
+    });
+    const sum = nat.reduce((a, b) => a + b, 0);
+    const cols = nat.map(w => w * tableW / sum);
+    const xs = []; cols.reduce((x, w) => { xs.push(x); return x + w; }, pad);
+
+    const drawCell = (x, y, w, bg, fg, text, align, bold) => {
+      g.fillStyle = bg; g.fillRect(x, y, w, rowH);
+      g.strokeStyle = '#5B6784'; g.lineWidth = Math.max(2, Math.round(W * 0.0013)); g.strokeRect(x, y, w, rowH);
+      g.fillStyle = fg; g.font = (bold ? 'bold ' : '') + cellFont + 'px ' + FONT;
+      g.textAlign = align;
+      g.fillText(text, align === 'left' ? x + cp : x + w / 2, y + rowH / 2 + cellFont * 0.35);
+    };
+    let y = topBlock;
+    headers.forEach((h, i) => drawCell(xs[i], y, cols[i], REPORT_COLORS[k(i)][0], '#FFFFFF', String(h), k(i) === 'name' ? 'left' : 'center', true));
+    rows.forEach((r, ri) => {
+      y += rowH;
+      const isTot = hasTotalRow && ri === rows.length - 1;
+      r.forEach((v, i) => {
+        const kind = k(i), col = REPORT_COLORS[kind] || REPORT_COLORS.x;
+        const zero = (v === 0 || v === '0') && kind !== 'name';
+        const zebra = (kind === 'name' || kind === 'x') && ri % 2 === 1;
+        let bg = col[1], fg = col[2];
+        if (kind === 'name' || kind === 'x') bg = zebra ? '#F2F5FA' : '#FFFFFF';
+        if (zero) { bg = '#FFFFFF'; fg = '#B0B7C6'; }
+        if (isTot) { bg = '#14213D'; fg = '#FFFFFF'; }
+        drawCell(xs[i], y, cols[i], bg, fg, cellText(v, i), kind === 'name' ? 'left' : 'center', !zero);
+      });
+    });
+    g.textAlign = 'left'; g.fillStyle = '#5B6784'; g.font = footSize + 'px ' + FONT;
+    g.fillText('Generated ' + new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }), pad, H - Math.round(pad * 0.55));
+    return cv;
+  }
+
+  function canvasToBlob(cv) { return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.95)); }
+
+  // mode: 'print' | 'jpg' | 'share'
+  async function printTable(title, subtitle, headers, rows, landscape, kinds, hasTotalRow, mode) {
+    const cv = buildReportCanvas(title, subtitle, headers, rows, landscape, kinds, hasTotalRow);
+    const fileName = (title + ' ' + subtitle).replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '') + '.jpg';
+    if (mode === 'jpg' || mode === 'share') {
+      const blob = await canvasToBlob(cv);
+      if (!blob) { showToast('Could not create the image'); return; }
+      if (mode === 'share') {
+        try {
+          const file = new File([blob], fileName, { type: 'image/jpeg' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title }); return; }
+        } catch (e) { if (e && e.name === 'AbortError') return; }
+        showToast('Sharing is not available here — downloading instead');
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = fileName;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      showToast('Image saved: ' + fileName);
+      return;
+    }
+    // print: one image, one page, full color
+    const maxH = landscape ? '186mm' : '272mm';
     document.getElementById('printArea').innerHTML = `
-      <div class="print-only pr">${css}
-        <h1>${esc(title)}</h1>
-        <div class="sub">${esc(subtitle)}</div>
-        <table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table>
-        <div class="foot">Generated ${esc(new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))}</div>
+      <div class="print-only">
+        <style>@page{size:A4 ${landscape ? 'landscape' : 'portrait'};margin:8mm;}</style>
+        <img alt="${esc(title)}" src="${cv.toDataURL('image/jpeg', 0.95)}" style="display:block;margin:0 auto;max-width:100%;max-height:${maxH};"/>
       </div>`;
-    setTimeout(() => { window.print(); }, 50);
+    setTimeout(() => { window.print(); }, 150);
+  }
+
+  function reportActions() {
+    const canShare = !!(navigator.canShare && (() => { try { return navigator.canShare({ files: [new File([''], 'a.jpg', { type: 'image/jpeg' })] }); } catch (e) { return false; } })());
+    return `<div class="report-actions">
+        <button class="btn btn-ghost btn-sm" data-act="print">🖨️ Print</button>
+        <button class="btn btn-accent btn-sm" data-act="jpg">🖼️ Download JPG</button>
+        ${canShare ? '<button class="btn btn-ghost btn-sm" data-act="share">↗ Share</button>' : ''}
+        <button class="btn btn-ghost btn-sm" data-act="csv">⬇ CSV</button>
+      </div>`;
+  }
+  function bindReportActions(reportFn, csvFn) {
+    document.querySelectorAll('.report-actions [data-act]').forEach(b => b.addEventListener('click', () => {
+      const a = b.dataset.act;
+      if (a === 'csv') csvFn(); else reportFn(a);
+    }));
   }
 
   function downloadCSV(filename, headerRow, rows) {
@@ -1013,11 +1077,11 @@
     rows.push(['Total', r.tot.m, r.tot.e, r.tot.n, r.tot.total, r.tot.rest, r.tot.leave]);
     return rows;
   }
-  function printShiftReport() {
+  function printShiftReport(mode) {
     if (!lastShiftReport) { showToast('Nothing to print yet'); return; }
     const r = lastShiftReport;
     printTable(r.stationName + ' — Shift Summary', monthLabelOf(r.month), SHIFT_HEAD,
-      shiftRows(r), false, ['name', 'm', 'e', 'n', 't', 'r', 'l'], true);
+      shiftRows(r), false, ['name', 'm', 'e', 'n', 't', 'r', 'l'], true, mode);
   }
   function downloadShiftReportCSV() {
     if (!lastShiftReport) { showToast('Nothing to download yet'); return; }
@@ -1030,11 +1094,11 @@
     rows.push(['Total', ...r.monthTotals, r.grand]);
     return rows;
   }
-  function printLeaveReport() {
+  function printLeaveReport(mode) {
     if (!lastLeaveReport) { showToast('Nothing to print yet'); return; }
     const r = lastLeaveReport;
     printTable(r.stationName + ' — ' + r.kind + ' Summary', 'Calendar year ' + r.year, ['Operator', ...MONTH_ABBR, 'Year'],
-      leaveRows(r), true, ['name', ...MONTH_ABBR.map(() => (r.kind === LEAVE ? 'l' : 'r')), 't'], true);
+      leaveRows(r), true, ['name', ...MONTH_ABBR.map(() => (r.kind === LEAVE ? 'l' : 'r')), 't'], true, mode);
   }
   function downloadLeaveReportCSV() {
     if (!lastLeaveReport) { showToast('Nothing to download yet'); return; }
